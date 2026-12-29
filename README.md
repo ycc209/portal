@@ -43,3 +43,7 @@ Mac 程式。把這台電腦上所有的頁面列在一起，Tailscale 和 local
 - `build.sh`：把程式包成 App。App 的識別碼預設是 `io.github.ycc209.portal`；想用自己的，在這個資料夾放一個 `local.env`，裡面寫 `PORTAL_BUNDLE_ID=你的識別碼`，git 不會上傳它。
 
 不想動到真的設定來測試時，可以用這幾個環境變數（`PORTAL_SNAPSHOT` 只有 debug 版有）：`PORTAL_TAILSCALE`（假的 tailscale 程式）、`PORTAL_STORE`（另一份設定）、`PORTAL_SNAPSHOT`（把畫面存成圖片後結束）。
+
+## 授權
+
+MIT，見 [LICENSE](LICENSE)。
