@@ -14,16 +14,15 @@ public struct Tailscale: Sendable {
     }
 
     /// The addresses are nil when Tailscale did not answer, so that the caller keeps the ones it had.
-    public func read() async -> (state: TailscaleState, addresses: [TailAddress]?) {
-        guard let path else { return (.notInstalled, []) }
+    public func read() async -> (state: TailscaleState, addresses: [TailAddress]?, network: NetworkMap?) {
+        guard let path else { return (.notInstalled, [], nil) }
         // Without this, the program inside Tailscale.app may open the app instead of answering.
         let cli = ["TAILSCALE_BE_CLI": "1"]
-        async let status = runCommand(path, ["status", "--json", "--peers=false"], environment: cli)
+        async let status = runCommand(path, ["status", "--json"], environment: cli)
         async let serve = runCommand(path, ["serve", "status", "--json"], environment: cli)
-        struct Status: Decodable { let BackendState: String }
-        let running = await status.flatMap { try? JSONDecoder().decode(Status.self, from: $0.output) }?.BackendState == "Running"
+        let network = await status.flatMap { NetworkMap.parse($0.output) }
         let addresses = await serve.flatMap { $0.status == 0 ? try? ServeConfig.parse($0.output) : nil }
-        return (running ? .connected : .off, addresses)
+        return (network != nil ? .connected : .off, addresses, network)
     }
 
     /// Runs one command that changes what Tailscale serves, with the words from `ServeChange`.

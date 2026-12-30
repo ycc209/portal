@@ -13,8 +13,8 @@ public struct Site: Sendable {
 
 public enum SiteReader {
     /// Nil when the port has no web page: a database, an app's private channel, a plain API.
-    public static func read(port: Int, isApp: Bool) async -> Site? {
-        let session = URLSession(configuration: configuration(timeout: isApp ? 3 : 12), delegate: LocalOnly(), delegateQueue: nil)
+    public static func read(port: Int, isApp: Bool, preview: Bool = false) async -> Site? {
+        let session = URLSession(configuration: configuration(timeout: preview ? 2 : (isApp ? 3 : 12)), delegate: LocalOnly(), delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
         for scheme in isApp ? ["http"] : ["http", "https"] {
             guard let url = URL(string: "\(scheme)://localhost:\(port)/"),
@@ -26,7 +26,7 @@ public enum SiteReader {
             if http.statusCode == 400 && scheme == "http" { continue }
             guard isPage || (redirected && !isApp) else { return nil }
             let html = String(decoding: body.prefix(600_000), as: UTF8.self)
-            let icon = await self.icon(in: html, page: http.url ?? url, session: session)
+            let icon = preview ? nil : await self.icon(in: html, page: http.url ?? url, session: session)
             return Site(title: HTML.title(html), icon: icon, isSecure: scheme == "https")
         }
         return nil

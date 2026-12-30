@@ -6,6 +6,9 @@ import ServiceManagement
 /// Looks round every few seconds and keeps the list of pages.
 @MainActor @Observable
 final class Store {
+    let pairing = Pairing()
+    var showsDevices = false
+    @ObservationIgnored private var readLaunchOptions = false
     private(set) var pages: [Page] = []
     private(set) var tailscale: TailscaleState = .connected
     private(set) var icons: [Int: NSImage] = [:]
@@ -49,9 +52,20 @@ final class Store {
         defaults = environment["PORTAL_STORE"].flatMap(UserDefaults.init(suiteName:)) ?? .standard
         memory = defaults.data(forKey: "memory").flatMap { try? JSONDecoder().decode(Memory.self, from: $0) } ?? Memory()
         notifiesLocal = !defaults.bool(forKey: "quietLocal")
+        defaults.removeObject(forKey: "miniShared")
+        defaults.removeObject(forKey: "connectionReport")
     }
 
     func start() {
+        Task {
+            var tick = 0
+            while !Task.isCancelled {
+                pairing.update(pairOnly: tick % 5 != 0)
+                reportIfRequested()
+                tick += 1
+                try? await Task.sleep(for: .seconds(2))
+            }
+        }
         Task {
             var round = 0
             while !Task.isCancelled {
@@ -64,7 +78,36 @@ final class Store {
         }
     }
 
+    // Optional local CLI switches for headless Macs. Pairing still needs consent on the other machine.
+    private func option(_ name: String) -> String? {
+        let args = CommandLine.arguments
+        guard let i = args.firstIndex(of: name), i + 1 < args.count else { return nil }
+        return args[i+1]
+    }
+
+    private func handleLaunchOptions() {
+        guard pairing.listening, !readLaunchOptions else { return }
+        readLaunchOptions = true
+        if let id = option("--forget-peer") { pairing.forget(id) }
+        if let id = option("--pair-with"), let peer = pairing.devices.first(where: { $0.id == id }) {
+            pairing.startPairing(peer, shareLocal: CommandLine.arguments.contains("--share-local"))
+        }
+    }
+
+    private func reportIfRequested() {
+        guard CommandLine.arguments.contains("--portal-report") else { return }
+        var info: [String: Any] = ["listening": pairing.listening, "error": pairing.error ?? "",
+                                   "paired": pairing.paired.map(\.id), "ports": pairing.remote.mapValues { $0.flatMap(\.links).map(\.port) }]
+        if let id = option("--check-peer"), let port = option("--check-port").flatMap(Int.init),
+           let page = pairing.remote[id]?.first(where: { $0.group == .local && $0.links.first?.port == port }),
+           let url = pairing.localURL(page) { info["loopback"] = url.absoluteString }
+        if let data = try? JSONSerialization.data(withJSONObject: info) {
+            defaults.set(data, forKey: "connectionReport")
+        }
+    }
+
     func refresh() {
+        pairing.update()
         probes = probes.filter { $0.value.isBusy }
         Task { await scan(askTailscale: true) }
     }
@@ -78,11 +121,13 @@ final class Store {
         async let sockets = Self.readListeners()
         if let answer = await answer {
             tailscale = answer.state
+            pairing.configure(answer.network)
+            handleLaunchOptions()
             addresses = answer.addresses ?? addresses
             // Without an answer nothing can be said about what is new, so the check below waits.
             tailscaleAnswered = answer.addresses != nil
         }
-        if let found = await sockets { listeners = found }
+        if let found = await sockets { listeners = found.filter { $0.pid != getpid() } }
 
         let ports = Set(listeners.map(\.port))
         probes = probes.filter { ports.contains($0.key) }
@@ -125,6 +170,7 @@ final class Store {
         }
         let next = Pages.build(addresses: addresses ?? [], listeners: listeners, sites: sites, memory: memory)
         if next != pages { pages = next }
+        pairing.publish(next, listeners: listeners)
         unread.formIntersection(next.map(\.id))
     }
 
@@ -164,6 +210,17 @@ final class Store {
     }
 
     func open(_ link: PageLink, of page: Page) {
+        if let id = page.sourceID {
+            guard page.isRunning, pairing.remote[id]?.contains(page) == true, page.links.contains(link) else { return }
+            if link.kind == .local {
+                guard let url = pairing.localURL(page) else {
+                    problem = "無法開啟遠端頁面，請確認兩台 Mac 的連線後再試。"
+                    return
+                }
+                NSWorkspace.shared.open(url)
+                return
+            }
+        }
         unread.remove(page.id)
         if let url = URL(string: link.url) { NSWorkspace.shared.open(url) }
     }
@@ -191,7 +248,8 @@ final class Store {
 
     /// The program behind a page, when closing it closes this page and nothing else.
     func program(_ page: Page) -> Listener? {
-        listeners.first { $0.port == page.localPort && $0.canBeStopped }
+        guard !page.isRemote else { return nil }
+        return listeners.first { $0.port == page.localPort && $0.canBeStopped }
     }
 
     /// The Tailscale address behind a link, when this app can take it down.

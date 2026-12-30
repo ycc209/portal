@@ -39,6 +39,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         store.start()
     }
 
+    func applicationWillTerminate(_ notification: Notification) { store.pairing.stop() }
+
     /// Closing the window leaves the menu bar icon, which keeps watching.
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 }

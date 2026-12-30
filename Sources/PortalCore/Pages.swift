@@ -1,7 +1,7 @@
 import Foundation
 
-public struct PageLink: Hashable, Sendable, Identifiable {
-    public enum Kind: Sendable { case tailscale, everyone, local }
+public struct PageLink: Codable, Hashable, Sendable, Identifiable {
+    public enum Kind: String, Codable, Sendable { case tailscale, everyone, local }
     public let kind: Kind
     public let url: String
     public let port: Int
