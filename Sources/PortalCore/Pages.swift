@@ -24,6 +24,8 @@ public struct Page: Identifiable, Hashable, Sendable {
     public let localPort: Int?
     /// What the page is remembered by, so that a name or "hidden" survives a restart. One per address.
     public let keys: [String]
+    /// The listener is still owned by the service, but the website did not answer.
+    public internal(set) var isUnresponsive = false
 }
 
 /// What the user decided and what was seen before.
@@ -44,7 +46,7 @@ public enum Pages {
     public static func localKey(_ listener: Listener) -> String { "local:\(listener.port):\(listener.project ?? listener.command)" }
     public static func tailKey(_ address: TailAddress) -> String { "tail:\(address.url)" }
 
-    public static func build(addresses: [TailAddress], listeners: [Listener], sites: [Int: Site], memory: Memory) -> [Page] {
+    public static func build(addresses: [TailAddress], listeners: [Listener], sites: [Int: Site], memory: Memory, unresponsive: Set<Int> = []) -> [Page] {
         let byPort = Dictionary(listeners.map { ($0.port, $0) }, uniquingKeysWith: { first, _ in first })
         var pages: [Page] = []
 
@@ -63,8 +65,10 @@ public enum Pages {
                 else { nil }
             let title = remembered(memory.names) ?? site?.title ?? remembered(memory.titles) ?? listener?.project
                 ?? port.map { "localhost:\($0)" } ?? addresses[0].url
+            let stalled = listener.map { unresponsive.contains($0.port) } ?? false
             pages.append(Page(id: id, title: title, project: listener?.project, group: note != nil ? .other : addresses.isEmpty ? .local : .tailscale,
-                              note: note, links: links, isRunning: port == nil || listener != nil, localPort: port, keys: keys))
+                              note: note, links: links, isRunning: !stalled && (port == nil || listener != nil),
+                              localPort: port, keys: keys, isUnresponsive: stalled))
         }
 
         for (port, group) in Dictionary(grouping: addresses.filter { $0.backendPort != nil }, by: { $0.backendPort! }) {

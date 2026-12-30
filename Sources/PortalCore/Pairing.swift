@@ -10,6 +10,64 @@ import CryptoKit
     public private(set) var error: String?
     public private(set) var listening = false
     public private(set) var notices: [String: String] = [:]
+    public private(set) var searchPermission: [String: Bool] = [:]
+    @ObservationIgnored public var history: ((String, Bool) -> [HistoryHit])?
+    public func sharesHistory(_ id: String) -> Bool { trust(id)?.shareHistory == true }
+    public func setHistory(_ id: String, enabled: Bool) {
+        guard var record = trust(id) else { return }
+        record.shareHistory = enabled
+        if save(saved.map { $0.owner == record.owner && $0.device.id == id ? record : $0 }) {
+            dropChannels(id)
+            if record.initiate == true { primary.insert(id) } else { waitingSince[id] = .now }
+            update()
+        }
+    }
+
+    static func historyReply(_ msg: Message, record: Trust, provider: ((String, Bool) -> [HistoryHit])?) -> Data? {
+        guard msg.kind == .history, record.shareHistory == true, msg.from == record.device.id, msg.to == record.owner,
+              let provider, let query = msg.query, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              query.utf8.count <= 256 else { return nil }
+        return try? JSONEncoder().encode(provider(query, record.shareLocal))
+    }
+
+    public func searchHistory(_ query: String, on id: String) async -> [HistoryHit]? {
+        let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, text.utf8.count <= 256, searchPermission[id] == true,
+              let me, let index, let record = trust(id), let key = record.signingKey,
+              let peer = devices.first(where: { $0.online && $0.id == id }) else { return nil }
+        let existing = await session(id)
+        guard !Task.isCancelled, listening, trust(id) == record, searchPermission[id] == true else { return nil }
+        let reply = await Self.request(.history, from: me, peer: peer, via: index, key: key, pin: record.peerKey, query: text, existing: existing)
+        guard !Task.isCancelled, listening, trust(id) == record, searchPermission[id] == true,
+              let data = reply?.0.pages, let hits = try? JSONDecoder().decode([HistoryHit].self, from: data),
+              hits.count <= 50, hits.allSatisfy(\.valid), Set(hits.map(\.id)).count == hits.count else { return nil }
+        return hits
+    }
+
+    @ObservationIgnored public var management: ServiceCenter?
+    public private(set) var remoteOffers: [String: [ServiceOffer]] = [:]
+    public func allow(_ item: Service, peer: Device, action: ServiceAction) {
+        guard listening, let record = trust(peer.id), devices.contains(peer), peer.online,
+              remoteOffers[peer.id] != nil, remote[peer.id] != nil else { return }
+        management?.grant(item, peer: peer, action: action, shareLocal: record.shareLocal)
+    }
+
+    public func perform(_ offer: ServiceOffer, peer: Device) async -> ServiceResult {
+        let id = peer.id
+        guard let me, let index, let record = trust(id), let key = record.signingKey,
+              remoteOffers[id]?.contains(offer) == true, peer.online, devices.contains(peer),
+              offer.expires > .now else { return .denied }
+        let socket = await session(id)
+        guard listening, !Task.isCancelled, trust(id) == record, remoteOffers[id]?.contains(offer) == true else { return .denied }
+        let reply = await Self.request(.control, from: me, peer: peer, via: index, key: key, pin: record.peerKey,
+                                       ticket: offer.id, operation: offer.action, existing: socket)
+        remoteOffers[id]?.removeAll { $0.id == offer.id }
+        let result = reply?.0.outcome ?? .uncertain
+        management?.log(offer.title, "\(peer.name) · \(offer.action.label) · \(result.text)")
+        update()
+        return result
+    }
+
     private var saved: [Trust] = []
     private var invites: [String: Invitation] = [:]
     @ObservationIgnored private let file = TrustFile()
@@ -21,6 +79,7 @@ import CryptoKit
     @ObservationIgnored private var published: [SharedPage] = []
     @ObservationIgnored private var owners: [Int: Int32] = [:]
     @ObservationIgnored private var incoming = 0
+    @ObservationIgnored private var previewOwners: [String: UUID] = [:]
     @ObservationIgnored private var bridges: [String: Gate] = [:]
     @ObservationIgnored private var pipes: [UUID: (String, Int?, Channel, Channel)] = [:]
 
@@ -65,6 +124,7 @@ import CryptoKit
         guard var record = trust(id) else { return }
         record.shareLocal = enabled
         if save(saved.map { $0.owner == record.owner && $0.device.id == id ? record : $0 }), !enabled {
+            management?.disconnect(id)
             for pipe in pipes.values where pipe.0 == id && pipe.1 != nil { pipe.2.stop(); pipe.3.stop() }
         }
     }
@@ -112,7 +172,7 @@ import CryptoKit
         let published = pages.filter { page in
             !page.isRemote && (page.group == .tailscale || (page.group == .local && page.localPort.flatMap { live[$0] } != nil))
         }.compactMap(SharedPage.init)
-        let allowed = Set(published.flatMap(\.links).filter { $0.kind == .local }.map(\.port))
+        let allowed = Set(published.filter(\.running).flatMap(\.links).filter { $0.kind == .local }.map(\.port))
         return (published, live.filter { allowed.contains($0.key) })
     }
 
@@ -126,18 +186,21 @@ import CryptoKit
     }
 
     public func stop() {
+        management?.disconnect(nil); remoteOffers.removeAll()
         server?.stop(); server = nil; listening = false; index = nil
         for gate in bridges.values { gate.stop() }
         for pipe in pipes.values { pipe.2.stop(); pipe.3.stop() }
         for id in Set(ready.keys).union(offered.keys) { dropChannels(id) }
         primary.removeAll(); waitingSince.removeAll()
-        bridges.removeAll(); remote.removeAll(); invites.removeAll(); notices.removeAll()
+        searchPermission.removeAll(); previewOwners.removeAll(); bridges.removeAll(); remote.removeAll(); invites.removeAll(); notices.removeAll()
     }
 
     private func disconnect(_ id: String) {
         dropChannels(id)
+        management?.disconnect(id); remoteOffers[id] = nil
+        searchPermission[id] = nil
         remote[id] = nil
-        for key in bridges.keys where key.hasPrefix("peer:\(id):") { bridges.removeValue(forKey: key)?.stop() }
+        for key in bridges.keys where key.hasPrefix("peer:\(id):") { previewOwners[key] = nil; bridges.removeValue(forKey: key)?.stop() }
         for pipe in pipes.values where pipe.0 == id { pipe.2.stop(); pipe.3.stop() }
     }
 
@@ -231,10 +294,20 @@ import CryptoKit
                         disconnect(id); return
                     }
                     if existing == nil { primary.insert(id); supply(peer) }
+                    if reply?.0.manager == true {
+                        let offers = reply?.0.offers ?? []
+                        if offers.count <= 128, Set(offers.map(\.id)).count == offers.count,
+                           offers.allSatisfy({ $0.title.count <= 160 && (1...65535).contains($0.port) }) {
+                            if remoteOffers[id] != offers { remoteOffers[id] = offers }
+                        } else { remoteOffers[id] = [] }
+                    } else {
+                        if remoteOffers[id] != nil { management?.disconnect(id); remoteOffers[id] = nil }
+                    }
+                    if searchPermission[id] != reply?.0.canSearch { searchPermission[id] = reply?.0.canSearch }
                     if remote[id] != list {
                         remote[id] = list
                         for name in bridges.keys where name.hasPrefix("peer:\(id):") && !list.contains(where: { $0.id == name && $0.isRunning }) {
-                            bridges.removeValue(forKey: name)?.stop()
+                            previewOwners[name] = nil; bridges.removeValue(forKey: name)?.stop()
                         }
                     }
                 }
@@ -243,12 +316,16 @@ import CryptoKit
     }
 
     private static func request(_ kind: Message.Kind, from me: Device, peer: Device, via index: UInt32,
-                                key: Curve25519.Signing.PrivateKey, pin: Data?, port: Int? = nil, existing: Channel? = nil) async -> (Message, Data, Channel)? {
-        let msg = Message(from: me.id, to: peer.id, kind: kind, port: port)
+                                key: Curve25519.Signing.PrivateKey, pin: Data?, port: Int? = nil, query: String? = nil, ticket: UUID? = nil, operation: ServiceAction? = nil, existing: Channel? = nil) async -> (Message, Data, Channel)? {
+        let msg = Message(from: me.id, to: peer.id, kind: kind, port: port, query: query, manager: kind == .list ? true : nil, ticket: ticket, operation: operation)
         guard let data = try? Envelope.encode(msg, by: key) else { return nil }
         return await blocking {
-            guard let socket = existing ?? Channel.make(peer.ip, Self.port, via: index), socket.write(data),
-                  let reply = socket.read(), let (answer, pub) = Envelope.verify(reply, from: peer.id, to: me.id, pinned: pin),
+            guard let socket = existing ?? Channel.make(peer.ip, Self.port, via: index) else { return nil }
+            if kind == .control {
+                var timeout = timeval(tv_sec: 40, tv_usec: 0)
+                setsockopt(socket.fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+            }
+            guard socket.write(data), let reply = socket.read(), let (answer, pub) = Envelope.verify(reply, from: peer.id, to: me.id, pinned: pin),
                   answer.request == msg.request, answer.kind == .accepted else { return nil }
             if kind == .pair {
                 guard let challenge = answer.challenge,
@@ -289,6 +366,22 @@ import CryptoKit
             case .list:
                 let list = published.filter { record.shareLocal || $0.links.first?.kind != .local }
                 answer.pages = try? JSONEncoder().encode(list)
+                answer.canSearch = record.shareHistory == true && history != nil
+                if msg.manager == true, let management {
+                    answer.manager = true
+                    answer.offers = management.offers(id, shareLocal: record.shareLocal)
+                }
+            case .control:
+                guard let management, let ticket = msg.ticket, let operation = msg.operation,
+                      msg.port == nil, msg.query == nil, msg.pages == nil, msg.offers == nil else { return }
+                answer.outcome = await management.accept(ticket, peer: peer, action: operation, shareLocal: record.shareLocal) { [weak self] in
+                    guard let self else { return false }
+                    return self.listening && self.trust(id) == record && self.devices.contains(peer)
+                        && self.remote[id] != nil && socket.usable()
+                }
+            case .history:
+                guard let data = Self.historyReply(msg, record: record, provider: history) else { return }
+                answer.pages = data
             case .open:
                 guard record.shareLocal, let port = msg.port, let pid = owners[port], pipes.count < 64,
                       await Listeners.holders(of: port) == [pid], owners[port] == pid, trust(id) == record else { return }
@@ -324,12 +417,21 @@ import CryptoKit
         pipes[uid] = nil
     }
 
-    public func localURL(_ page: Page) -> URL? {
+    /// Release only the temporary listener this preview created. A click or copy keeps it alive.
+    public func finishPreview(_ page: Page, owner: UUID) {
+        guard previewOwners[page.id] == owner else { return }
+        previewOwners[page.id] = nil
+        bridges.removeValue(forKey: page.id)?.stop()
+    }
+
+    public func localURL(_ page: Page, preview: UUID? = nil) -> URL? {
         guard let id = page.sourceID, remote[id]?.contains(page) == true, page.isRunning, page.group == .local,
               let link = page.links.first, let scheme = URL(string: link.url)?.scheme else { return nil }
+        if preview == nil { previewOwners[page.id] = nil }
         if bridges[page.id] == nil {
             let preferred = link.port >= 1024 && link.port != Self.port ? link.port : 0
             guard let socket = Channel.make("127.0.0.1", preferred, listen: true) ?? Channel.make("127.0.0.1", 0, listen: true) else { return nil }
+            previewOwners[page.id] = preview
             bridges[page.id] = Gate(socket) { [weak self] client in
                 guard let self, client.ip == "127.0.0.1", self.pipes.count < 64, self.listening,
                       let me = self.me, let index = self.index, let record = self.trust(id),

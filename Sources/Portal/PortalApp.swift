@@ -7,7 +7,14 @@ struct PortalApp: App {
 
     var body: some Scene {
         Window("入口", id: "main") { PortalWindow().environment(delegate.store) }
-            .defaultSize(width: 700, height: 800)
+            .defaultSize(width: 600, height: 620)
+            .commands {
+                CommandGroup(after: .newItem) {
+                    SectionCommand(store: delegate.store, section: .sites).keyboardShortcut("1")
+                    SectionCommand(store: delegate.store, section: .projects).keyboardShortcut("y")
+                    SectionCommand(store: delegate.store, section: .services).keyboardShortcut("m", modifiers: [.command, .shift])
+                }
+            }
         MenuBarExtra {
             MenuPanel().environment(delegate.store)
         } label: {
@@ -24,6 +31,7 @@ struct PortalApp: App {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let store = Store()
     private let notifier = Notifier()
+    private let quickSearch = QuickSearch()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         #if DEBUG
@@ -35,11 +43,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let off = await notifier.isOff()
             if store.messagesAreOff != off { store.messagesAreOff = off }
         }
+        quickSearch.install(store)
+        store.manager.onReminder = { [notifier] in notifier.remind($0) }
         notifier.start()
         store.start()
     }
 
-    func applicationWillTerminate(_ notification: Notification) { store.pairing.stop() }
+    func applicationWillTerminate(_ notification: Notification) { quickSearch.stop(); store.pairing.stop() }
 
     /// Closing the window leaves the menu bar icon, which keeps watching.
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }

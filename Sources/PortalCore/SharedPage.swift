@@ -6,12 +6,14 @@ public struct SharedPage: Codable, Sendable {
     public let project: String?
     public let links: [PageLink]
     public let running: Bool
+    public let unresponsive: Bool?
 
     public init?(_ page: Page) {
         guard page.group != .other else { return nil }
         title = page.title
         project = page.project
         running = page.isRunning
+        unresponsive = page.isUnresponsive ? true : nil
         // Prefer the existing network address. Only local-only pages need a tunnel.
         links = page.links.filter { page.group == .local || $0.kind != .local }
     }
@@ -27,7 +29,7 @@ public struct SharedPage: Codable, Sendable {
             else { throw CocoaError(.coderReadCorrupt) }
             return Page(id: "peer:" + peer.id + ":" + first.url, title: item.title, project: item.project,
                         group: first.kind == .local ? .local : .tailscale, note: nil, links: item.links,
-                        isRunning: item.running, localPort: nil, keys: [])
+                        isRunning: item.running, localPort: nil, keys: [], isUnresponsive: !item.running && item.unresponsive == true)
         }
     }
 }

@@ -53,11 +53,12 @@ struct Trust: Codable, Equatable {
     let localKey, peerKey: Data
     var shareLocal: Bool
     var initiate: Bool? = nil
+    var shareHistory: Bool? = nil
     var signingKey: Curve25519.Signing.PrivateKey? { try? .init(rawRepresentation: localKey) }
 }
 
 struct Message: Codable, Sendable {
-    enum Kind: String, Codable { case pair, list, open, forget, accepted, confirm, standby }
+    enum Kind: String, Codable { case pair, list, open, forget, accepted, confirm, standby, history, control }
     let from, to: String
     let kind: Kind
     var request = UUID()
@@ -65,6 +66,13 @@ struct Message: Codable, Sendable {
     var port: Int?
     var pages: Data?
     var challenge: UUID?
+    var canSearch: Bool?
+    var query: String?
+    var manager: Bool?
+    var offers: [ServiceOffer]?
+    var ticket: UUID?
+    var operation: ServiceAction?
+    var outcome: ServiceResult?
 }
 struct Envelope: Codable {
     let payload, key, signature: Data

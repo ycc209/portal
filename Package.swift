@@ -8,5 +8,6 @@ let package = Package(
         .target(name: "PortalCore"),
         .executableTarget(name: "Portal", dependencies: ["PortalCore"]),
         .testTarget(name: "PortalCoreTests", dependencies: ["PortalCore"]),
+        .testTarget(name: "PortalTests", dependencies: ["Portal","PortalCore"]),
     ]
 )

@@ -60,6 +60,7 @@ extension PageLink {
 }
 
 extension Page {
+    var offlineText: String { isUnresponsive ? "無回應" : "未啟動" }
     var subtitle: String {
         var parts: [String] = []
         if let project, project.caseInsensitiveCompare(title) != .orderedSame { parts.append(project) }
@@ -69,7 +70,7 @@ extension Page {
         case .temporary: parts.append("臨時開的，網址會變")
         case nil: break
         }
-        if !isRunning { parts.append("程式沒有在跑，現在打不開") }
+        if !isRunning { parts.insert(offlineText, at: 0) }
         return parts.joined(separator: "，")
     }
 }
@@ -90,16 +91,17 @@ struct Plate: View {
     var body: some View {
         Button(action: action) {
             HStack(spacing: isCompact ? 3 : 5) {
-                // In the small list the color says which kind it is. A public address always shows its globe.
-                if viaPeer {
-                    Image(systemName: "arrow.left.arrow.right").font(.system(size: isCompact ? 9 : 11, weight: .semibold))
-                } else if !isCompact || link.kind == .everyone {
-                    Image(systemName: link.kind.symbol).font(.system(size: isCompact ? 9 : 11, weight: .semibold))
+                if link.kind == .everyone {
+                    Image(systemName: "globe").font(.caption)
+                    if !isCompact { Text("公開").font(.callout.weight(.medium)) }
+                } else if !isCompact {
+                    Text(link.kind == .tailscale ? "Tailscale" : viaPeer ? "配對" : "本機").font(.callout)
+                } else if viaPeer {
+                    Image(systemName: "arrow.left.arrow.right").font(.caption2)
                 }
-                if link.kind == .everyone, !isCompact { Text("公開").font(.system(size: 12, weight: .semibold)) }
                 // Room for the longest number there is, so that the plates line up down the list.
                 Text(verbatim: "00000").hidden().overlay(alignment: .trailing) { Text(verbatim: String(link.port)).fixedSize() }
-                    .font(.system(size: isCompact ? 11.5 : 13, weight: .semibold, design: .rounded)).monospacedDigit()
+                    .font(.system(size: isCompact ? 11.5 : 12.5, weight: .medium, design: .rounded)).monospacedDigit()
             }
             .padding(.horizontal, isCompact ? 6 : 8)
             .frame(height: isCompact ? 20 : 26)
@@ -108,9 +110,6 @@ struct Plate: View {
             .overlay {
                 if !isLit {
                     shape.strokeBorder(.secondary.opacity(0.45), style: StrokeStyle(lineWidth: 1, dash: [3, 2.5]))
-                } else if link.kind.paint != nil, !isCompact {
-                    // The white line round an enamel number plate.
-                    RoundedRectangle(cornerRadius: 5, style: .continuous).inset(by: 2).strokeBorder(.white.opacity(0.38), lineWidth: 0.75)
                 }
             }
             .contentShape(shape)
@@ -122,13 +121,15 @@ struct Plate: View {
 
     private var ink: AnyShapeStyle {
         if !isLit { return AnyShapeStyle(.secondary) }
-        return link.kind.paint == nil ? AnyShapeStyle(.primary.opacity(0.85)) : AnyShapeStyle(.white)
+        if link.kind == .everyone { return AnyShapeStyle(.white) }
+        if link.kind == .tailscale { return AnyShapeStyle(Color(light: 0x195BB6, dark: 0x83BAFF)) }
+        return AnyShapeStyle(.secondary)
     }
 
     private var fill: AnyShapeStyle {
         if !isLit { return AnyShapeStyle(.clear) }
-        guard let paint = link.kind.paint else { return AnyShapeStyle(.primary.opacity(isHovering ? 0.13 : 0.07)) }
-        return AnyShapeStyle(paint.mix(with: .white, by: isHovering ? 0.12 : 0))
+        if link.kind == .everyone { return AnyShapeStyle(Paint.open) }
+        return AnyShapeStyle((link.kind.paint ?? Color.primary).opacity(isHovering ? 0.14 : link.kind == .tailscale ? 0.08 : 0.04))
     }
 }
 
@@ -227,9 +228,20 @@ struct PageRow: View {
     @Environment(Store.self) private var store
     let page: Page
     var isCompact = false
+    @Environment(\.openWindow) private var openWindow
     @State private var isHovering = false
+    private var expanded: Bool { !isCompact && store.navigation.expanded == page.libraryKey }
+    private var canPreview: Bool {
+        previewing && !isCompact && hoverPreview && page.group != .other && page.isRunning
+            && store.navigation.expanded == nil && store.navigation.section == .sites
+    }
+    @AppStorage("hoverPreview") private var hoverPreview = true
+    @State private var showQR = false
+    @State private var previewing = false
+    @State private var token = UUID()
     @State private var prompt: Prompt?
     @State private var answer = ""
+    @State private var reviewed: Service?
 
     private var viaPeer: Bool { page.isRemote && page.group == .local }
     private var hint: String {
@@ -244,15 +256,33 @@ struct PageRow: View {
 
     var body: some View {
         HStack(spacing: isCompact ? 8 : 10) {
-            Button { if let link = store.mainLink(page) { store.open(link, of: page) } } label: {
+            Button {
+                previewing = false
+                if isCompact {
+                    store.favoritesOnly = false
+                    store.navigation.show(page)
+                    openWindow(id: "main"); NSApp.activate()
+                } else { store.navigation.toggle(page) }
+            } label: {
                 HStack(spacing: isCompact ? 9 : 12) {
-                    PageIcon(page: page, image: page.localPort.flatMap { store.icons[$0] }, size: isCompact ? 26 : 34)
+                    PageIcon(page: page, image: page.localPort.flatMap { store.icons[$0] }, size: isCompact ? 26 : 29)
                     VStack(alignment: .leading, spacing: 1) {
                         HStack(spacing: 6) {
                             Text(page.title).font(isCompact ? .body : .system(size: 14, weight: .medium)).lineLimit(1).truncationMode(.tail)
+                            if store.library.favorite(page) && page.group != .other {
+                                Image(systemName: "star.fill").font(.caption).foregroundStyle(.orange)
+                            }
+                            if expanded {
+                                Image(systemName: "chevron.up").font(.caption.bold()).foregroundStyle(.secondary).accessibilityHidden(true)
+                            }
                             if store.unread.contains(page.id) { NewBadge() }
                         }
-                        if !page.subtitle.isEmpty {
+                        if !page.isRunning {
+                            Text(page.offlineText + (store.library.pinned(page) ? " · " + store.origin(page) : ""))
+                                .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        } else if store.library.pinned(page) && page.group != .other {
+                            Text(store.origin(page)).font(.caption).lineLimit(1).foregroundStyle(.secondary)
+                        } else if !page.subtitle.isEmpty && page.group == .other {
                             Text(page.subtitle).font(isCompact ? .caption : .callout).foregroundStyle(.secondary).lineLimit(1)
                         }
                     }
@@ -261,10 +291,33 @@ struct PageRow: View {
                 .contentShape(.rect)
             }
             .buttonStyle(.plain)
-            .disabled(!page.isRunning)
-            .help(hint)
+            .foregroundStyle(page.isRunning ? Color.primary : Color.secondary)
+            .accessibilityLabel("\(expanded ? "收合" : "展開") · \(page.title)" + (page.isRunning ? "" : " · " + page.offlineText))
+            .keyboardShortcut(expanded ? .cancelAction : nil)
+            .onChange(of: expanded) { previewing = false }
+            .onHover { previewing = $0 }
+            .task(id: canPreview) {
+                guard canPreview else {
+                    HoverWindow.shared.close(token); return
+                }
+                try? await Task.sleep(for: .milliseconds(550))
+                guard !Task.isCancelled else { return }
+                HoverWindow.shared.show(page, store: store, token: token)
+            }
+            .onDisappear { HoverWindow.shared.close(token) }
+            .accessibilityHint("檢視專案資訊與服務管理。點右側連接埠開啟網站。")
 
-            // A page that is not running keeps its plates, unlit: the address is still there to move or take down.
+            HStack(spacing: 4) {
+                if page.group != .other { CopyButton(page: page) }
+                if !isCompact {
+                    Menu { actions } label: { Image(systemName: "ellipsis").frame(width: 22, height: 22).contentShape(.rect) }
+                        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                        .accessibilityLabel("\(page.title)的更多動作")
+                }
+            }
+            .opacity(isHovering ? 1 : 0)
+            .popover(isPresented: $showQR) { CodeCard(page: page).environment(store) }
+
             HStack(spacing: isCompact ? 4 : 6) {
                 ForEach(page.links) { link in
                     Plate(link: link, isCompact: isCompact, isLit: page.isRunning && (link.kind != .tailscale || store.tailscale == .connected), viaPeer: viaPeer) {
@@ -274,16 +327,12 @@ struct PageRow: View {
                     .accessibilityLabel(viaPeer ? hint : "用\(link.label)打開\(page.title)")
                 }
             }
-            if !isCompact && !viaPeer {
-                Menu { actions } label: { Image(systemName: "ellipsis").frame(width: 22, height: 22).contentShape(.rect) }
-                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-                    .opacity(isHovering ? 1 : 0.3)
-                    .accessibilityLabel("\(page.title)的更多動作")
-            }
         }
+        .saturation(page.isRunning ? 1 : 0)
         .padding(.horizontal, isCompact ? 8 : 10).padding(.vertical, isCompact ? 5 : 7)
         .background(.primary.opacity(isHovering ? 0.06 : 0), in: .rect(cornerRadius: 10, style: .continuous))
         .onHover { isHovering = $0 }
+        .onChange(of: showQR) { if showQR { HoverWindow.shared.close(token) } }
         .contextMenu { actions }
         .alert(question, isPresented: Binding { prompt != nil } set: { if !$0 { prompt = nil } }, presenting: prompt) { prompt in
             switch prompt {
@@ -337,7 +386,7 @@ struct PageRow: View {
         case .close(let link):
             "\(link.url)\n\(link.kind == .everyone ? "網路上的人" : "你的手機和其他電腦")會打不開。程式不會停，這台電腦用 localhost 還是打得開。"
         case .stop:
-            "會停掉 localhost:\(page.localPort ?? 0) 的程式\(store.program(page).map { "（\($0.command)）" } ?? "")。之後要用，得回原來的地方再開一次。"
+            "會停止「\(reviewed?.title ?? page.title)」及其所有連接埠（\(reviewed?.portText ?? "")）。"
         case .stuck: "它可能還在收尾，或是有別的程式又把它開起來了。強制關掉的話，它來不及存檔。"
         case .trouble: ""
         }
@@ -345,17 +394,24 @@ struct PageRow: View {
 
     private func stop(force: Bool) {
         Task {
-            switch await store.stop(page, force: force) {
+            guard let reviewed else { return }
+            let result = await store.manager.execute(reviewed, action: .stop, force: force)
+            switch result {
             case .stopped: break
             case .stillRunning: prompt = .stuck
-            case .changed: prompt = .trouble("這個位置已經換成別的程式了，所以沒有動它。")
-            case .notAllowed: prompt = .trouble("關不掉：它不是你這個帳號開的。")
+            default: prompt = .trouble(result.text)
             }
+            store.refresh()
         }
     }
 
     @ViewBuilder private var actions: some View {
+        if page.group != .other {
+            LibraryActions(page: page, showQR: $showQR)
+            Divider()
+        }
         if viaPeer {
+            Button("複製網址", systemImage: "doc.on.doc") { store.copyPage(page) }.disabled(!page.isRunning)
             Button("透過配對裝置打開", systemImage: "arrow.up.forward.app") {
                 if let link = page.links.first { store.open(link, of: page) }
             }.disabled(!page.isRunning)
@@ -375,8 +431,9 @@ struct PageRow: View {
         } else {
             Button("隱藏", systemImage: "eye.slash") { store.setHidden(page, true) }
         }
-        let shared = page.links.filter { store.address($0) != nil }
-        if !shared.isEmpty || store.program(page) != nil { Divider() }
+        let shared = page.links.filter { store.address($0) != nil && store.canChange($0) }
+        let item = store.manager.forPage(page)
+        if !shared.isEmpty || item != nil { Divider() }
         ForEach(shared) { link in
             // Only an address that Tailscale can be told how to make again can move.
             if store.address(link)?.target != nil {
@@ -384,8 +441,8 @@ struct PageRow: View {
             }
             Button("關掉 \(link.label) 網址…", systemImage: "minus.circle") { prompt = .close(link) }
         }
-        if store.program(page) != nil {
-            Button("關掉這個頁面…", systemImage: "xmark.circle", role: .destructive) { prompt = .stop }
+        if let item, store.manager.allowed(item) {
+            Button("停止服務…", systemImage: "stop.circle", role: .destructive) { reviewed = item; prompt = .stop }
         }
     }
 }
@@ -406,6 +463,7 @@ struct Notices: View {
         if let problem = store.pairing.error {
             notice(problem, "network.slash", "重試") { store.refresh() }
         }
+        if let reason = store.shortcutWarning { notice(reason, "keyboard") }
         if store.messagesAreOff {
             notice("通知還沒打開，有新頁面不會跳出來。", "bell.slash", "去打開") { Notifier.openSettings() }
         }
@@ -424,9 +482,19 @@ struct Notices: View {
 }
 
 struct SettingsMenu: View {
+    @AppStorage("hoverPreview") private var hoverPreview = true
     @Environment(Store.self) private var store
     var body: some View {
         @Bindable var store = store
+        SectionCommand(store: store, section: .sites)
+        SectionCommand(store: store, section: .projects)
+        SectionCommand(store: store, section: .services)
+        Divider()
+        Picker("全域搜尋快捷鍵", selection: $store.shortcut) {
+            ForEach(QuickSearch.choices.indices, id: \.self) { i in Text(QuickSearch.choices[i]).tag(i) }
+        }
+        Toggle("懸停預覽網頁", isOn: $hoverPreview)
+        Divider()
         Toggle("新的 localhost 頁面也通知我", isOn: $store.notifiesLocal)
         Toggle("開機後自動打開", isOn: Binding { store.opensAtLogin } set: { store.setOpensAtLogin($0) })
     }
@@ -435,22 +503,109 @@ struct SettingsMenu: View {
 /// The main window: every page, with all its links.
 struct PortalWindow: View {
     @Environment(Store.self) private var store
+    @AppStorage("gallery") private var gallery = false
     @AppStorage("showsOther") private var showsOther = false
 
     var body: some View {
         @Bindable var store = store
-        ScrollView { PortalList(showsOther: $showsOther).padding(.horizontal, 20).padding(.vertical, 16) }
-            .frame(minWidth: 560, idealWidth: 700, minHeight: 360, idealHeight: 800)
-            .navigationSubtitle(store.isReady ? "\(store.pages.count { $0.group != .other } + store.pairing.count) 個頁面" : "")
-            .toolbar {
-                Button("裝置配對", systemImage: "link") { store.showsDevices = true }
-                    .labelStyle(.titleAndIcon).help("配對與管理 Tailscale 裝置")
-                Button("重新整理", systemImage: "arrow.clockwise") { store.refresh() }.keyboardShortcut("r").help("重新整理（⌘R）")
-                Menu("設定", systemImage: "gearshape") { SettingsMenu() }
+        @Bindable var navigation = store.navigation
+        let section = navigation.section
+        Group {
+            switch section {
+            case .sites: homepage
+            case .projects: HistoryView()
+            case .services: ManagementView()
             }
-            .sheet(isPresented: $store.showsDevices) { DevicesView().environment(store) }
-            .alert(store.problem ?? "", isPresented: Binding { store.problem != nil } set: { if !$0 { store.problem = nil } }) { Button("好") {} }
-            .onDisappear { store.markAllRead() }
+        }
+        .frame(minWidth: 560, idealWidth: 600, minHeight: 405, idealHeight: 620)
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in HoverWindow.shared.close() }
+        .toolbar(removing: .title)
+        .toolbar {
+            ToolbarItemGroup(placement: .navigation) {
+                if section != .sites {
+                    Button("回到網站", systemImage: "chevron.left") { store.navigation.visit(.sites) }
+                        .help("回到網站（⌘1）")
+                }
+                SectionMenu()
+            }
+            if section == .sites {
+                ToolbarItemGroup(placement: .primaryAction) {
+                    Button("快速搜尋", systemImage: "magnifyingglass") { store.launchSearch() }
+                        .keyboardShortcut("f").help("快速搜尋（⌘F）")
+                    Toggle(isOn: $store.favoritesOnly) { Label("我的最愛", systemImage: store.favoritesOnly ? "star.fill" : "star") }
+                        .help("只看我的最愛")
+                    Button(gallery ? "清單" : "縮圖", systemImage: gallery ? "list.bullet" : "square.grid.2x2") {
+                        HoverWindow.shared.close()
+                        gallery.toggle()
+                    }.help(gallery ? "切換為清單" : "切換為縮圖")
+                    Button("裝置配對", systemImage: "link") { store.showsDevices = true }
+                        .labelStyle(.iconOnly).help("配對與管理 Tailscale 裝置")
+                    Menu("設定", systemImage: "gearshape") {
+                        Button("重新整理", systemImage: "arrow.clockwise") { store.refresh() }
+                            .keyboardShortcut("r")
+                        Divider()
+                        SettingsMenu()
+                    }.menuIndicator(.hidden)
+                }
+            }
+        }
+        .sheet(item: $navigation.review) { request in
+            ReviewSheet(items: [request.item], action: request.action, center: store.manager)
+        }
+        .sheet(isPresented: $store.showsDevices) { DevicesView().environment(store) }
+        .alert(store.problem ?? "", isPresented: Binding { store.problem != nil } set: { if !$0 { store.problem = nil } }) { Button("好") {} }
+        .onDisappear { store.markAllRead(); store.navigation.collapse() }
+    }
+
+    private var homepage: some View {
+        let keys = (store.visible + (showsOther && !gallery && !store.favoritesOnly ? store.pages(in: .other) : [])).map(\.libraryKey)
+        return ScrollViewReader { scroll in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    Notices()
+                    if gallery {
+                        Gallery()
+                    } else {
+                        PortalList(showsOther: $showsOther)
+                    }
+                }.padding(.horizontal, 18).padding(.vertical, 16)
+            }
+            .onChange(of: keys, initial: true) { store.navigation.reconcile(keys) }
+            .task(id: Reveal(key: store.navigation.expanded, gallery: gallery, pins: store.pinned.map(\.id))) {
+                guard let key = store.navigation.expanded else { return }
+                await Task.yield()
+                guard !Task.isCancelled else { return }
+                scroll.scrollTo(key)
+            }
+            .alert("網站資訊", isPresented: Binding(get: { store.history.error != nil || store.manager.issue != nil }, set: { if !$0 { store.history.error = nil; store.manager.issue = nil } })) {
+                Button("好") { store.history.error = nil; store.manager.issue = nil }
+            } message: { Text(store.history.error ?? store.manager.issue ?? "") }
+        }
+    }
+    private struct Reveal: Equatable {
+        let key: String?
+        let gallery: Bool
+        let pins: [String]
+    }
+}
+
+struct LocalHeading: View {
+    @Environment(Store.self) private var store
+    let empty: Bool
+    var compact = false
+    private var message: String {
+        if !store.isReady { return "檢查中…" }
+        if store.pinned.contains(where: { !$0.isRemote }) { return "已列在釘選區" }
+        if !compact && store.favoritesOnly { return "沒有本機最愛" }
+        return "目前沒有網站"
+    }
+    var body: some View {
+        HStack {
+            Label("這台 Mac", systemImage: "laptopcomputer")
+                .font(compact ? .caption.bold() : .headline).accessibilityAddTraits(.isHeader)
+            Spacer()
+            if empty { Text(message).font(.callout).foregroundStyle(.secondary) }
+        }.padding(.horizontal, compact ? 8 : 12).frame(height: 26)
     }
 }
 
@@ -460,22 +615,34 @@ struct PortalList: View {
     @Binding var showsOther: Bool
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 24) {
-            Notices()
-            section("Tailscale", "這台 Mac", .tailscale, .tailscale)
-            section("localhost", "這台 Mac", .local, .local)
+        VStack(alignment: .leading, spacing: 18) {
+            if !store.pinned.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    Label("已釘選", systemImage: "pin.fill").font(.headline).padding(.leading, 16)
+                    card(store.pinned)
+                }
+            }
+            let local = (store.pages(in: .tailscale) + store.pages(in: .local)).filter { !store.library.pinned($0) && (!store.favoritesOnly || store.library.favorite($0)) }
+            VStack(alignment: .leading, spacing: 5) {
+                LocalHeading(empty: local.isEmpty)
+                if !local.isEmpty { card(local) }
+            }
             if store.pairing.paired.isEmpty && store.pairing.listening {
                 Button("配對另一台 Mac", systemImage: "plus.circle") { store.showsDevices = true }
                     .buttonStyle(.borderless).padding(.leading, 16)
             }
-            ForEach(store.pairing.paired) { device in
-                VStack(alignment: .leading, spacing: 12) {
-                    PeerHeader(device: device)
-                    section("Tailscale", "", .tailscale, .tailscale, peer: device.id)
-                    section("localhost", "透過配對連線開啟", .local, .local, peer: device.id)
+            ForEach(store.pairing.paired.filter { peer in
+                !store.favoritesOnly || store.visible.contains { $0.sourceID == peer.id && !store.library.pinned($0) }
+            }) { device in
+                let pages = store.visible.filter { $0.sourceID == device.id && !store.library.pinned($0) }
+                if !pages.isEmpty || store.pairing.remote[device.id]?.isEmpty != false {
+                    VStack(alignment: .leading, spacing: 5) {
+                        PeerHeader(device: device)
+                        if !pages.isEmpty { card(pages) }
+                    }
                 }
             }
-            let other = store.pages(in: .other)
+            let other = store.favoritesOnly ? [] : store.pages(in: .other)
             if !other.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
                     Button { withAnimation(reduceMotion ? nil : .snappy) { showsOther.toggle() } } label: {
@@ -490,53 +657,25 @@ struct PortalList: View {
                     if showsOther { card(other) }
                 }
             }
-            if !store.isReady {
-                ProgressView("正在找頁面…").frame(maxWidth: .infinity).padding(.top, 60)
-            } else if store.pages.isEmpty && store.pairing.paired.isEmpty {
-                ContentUnavailableView("現在沒有頁面", systemImage: "door.left.hand.closed", description: Text("開了新的 localhost 或 Tailscale 頁面，幾秒內就會出現在這裡。"))
-            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         // A page that starts or stops slides in or out, so the eye can follow what changed.
         .animation(reduceMotion ? nil : .snappy(duration: 0.3), value: store.pages.map(\.id))
     }
 
-    /// `kind` is the plate that this group's own address wears; its mark beside the name explains the color.
-    @ViewBuilder private func section(_ title: String, _ detail: String, _ group: Page.Group, _ kind: PageLink.Kind, peer: String? = nil) -> some View {
-        let pages = peer.map { id in (store.pairing.remote[id] ?? []).filter { $0.group == group } } ?? store.pages(in: group)
-        if !pages.isEmpty {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 8) {
-                    HStack(spacing: 8) {
-                        if peer != nil && kind == .local {
-                            Image(systemName: "arrow.left.arrow.right").frame(width: 30)
-                        } else { PlateMark(kind: kind) }
-                        Text(title).font(.title3.weight(.semibold))
-                        Text(detail).font(.callout).foregroundStyle(.secondary)
-                    }
-                    .fixedSize().accessibilityElement(children: .combine).accessibilityAddTraits(.isHeader)
-                    Spacer(minLength: 8)
-                    // The street the plates below stand in: this name and a plate's number make the whole address.
-                    if kind != .local, let host = host(of: pages) {
-                        Text(host).font(.callout).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).textSelection(.enabled)
-                            .help("這組服務在 Tailscale 上的主機名稱。後面接「:」和門牌上的數字，就是完整的網址。")
-                    }
+    private func card(_ pages: [Page]) -> some View {
+        VStack(spacing: 0) {
+            ForEach(pages) { page in
+                let expanded = store.navigation.expanded == page.libraryKey
+                VStack(spacing: 0) {
+                    PageRow(page: page)
+                    if expanded { PagePanel(page: page).id(page.libraryKey + "-panel") }
                 }
-                .padding(.leading, 16).padding(.trailing, 48)
-                card(pages)
+                .background(expanded ? Color(nsColor: .controlBackgroundColor) : .clear, in: .rect(cornerRadius: 11))
+                .id(page.libraryKey)
             }
         }
-    }
-
-    /// The one name all the Tailscale addresses share, if they do.
-    private func host(of pages: [Page]) -> String? {
-        let hosts = Set(pages.flatMap(\.links).filter { $0.kind != .local }.compactMap { URL(string: $0.url)?.host() })
-        return hosts.count == 1 ? hosts.first : nil
-    }
-
-    private func card(_ pages: [Page]) -> some View {
-        VStack(spacing: 0) { ForEach(pages) { PageRow(page: $0) } }
-            .padding(6)
+            .padding(5)
             .background(Paint.card, in: .rect(cornerRadius: 16, style: .continuous))
     }
 }
@@ -551,11 +690,19 @@ struct MenuPanel: View {
             Notices()
             ScrollView {
                 VStack(alignment: .leading, spacing: 1) {
+                    let pins = store.allPages.filter { $0.group != .other && store.library.pinned($0) }
+                    if !pins.isEmpty {
+                        Label("已釘選", systemImage: "pin.fill").font(.caption.bold()).foregroundStyle(.secondary).frame(height: 26)
+                        ForEach(pins) { PageRow(page: $0, isCompact: true).frame(height: 44) }
+                    }
+                    if !store.pages.contains(where: { $0.group != .other && !store.library.pinned($0) }) {
+                        LocalHeading(empty: true, compact: true)
+                    }
                     group("Tailscale · 這台 Mac", .tailscale, .tailscale)
                     group("localhost · 這台 Mac", .local, .local)
                     ForEach(store.pairing.paired) { device in
                         PeerHeader(device: device, compact: true)
-                        ForEach(store.pairing.remote[device.id] ?? []) { PageRow(page: $0, isCompact: true).frame(height: 44) }
+                        ForEach((store.pairing.remote[device.id] ?? []).filter { !store.library.pinned($0) }) { PageRow(page: $0, isCompact: true).frame(height: 44) }
                     }
                 }
             }
@@ -563,8 +710,9 @@ struct MenuPanel: View {
             .frame(height: min(560, height))
             Divider()
             HStack {
-                Button("打開入口", systemImage: "macwindow") { openWindow(id: "main"); NSApp.activate() }
+                Button("打開入口", systemImage: "macwindow") { store.navigation.visit(.sites); openWindow(id: "main"); NSApp.activate() }
                 Spacer()
+                Button("搜尋", systemImage: "magnifyingglass") { store.launchSearch() }.labelStyle(.iconOnly)
                 Button("裝置配對") { openWindow(id: "main"); NSApp.activate(); store.showsDevices = true }
                 Menu { SettingsMenu(); Divider(); Button("結束入口") { NSApp.terminate(nil) } } label: { Image(systemName: "gearshape") }
                     .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().accessibilityLabel("設定")
@@ -578,11 +726,11 @@ struct MenuPanel: View {
     /// A scroll view in a menu bar panel has no height of its own, so it is worked out from the rows.
     private var height: CGFloat {
         let local = [Page.Group.tailscale, .local].map { store.pages(in: $0).count }.filter { $0 > 0 }
-        return max(40, CGFloat(local.reduce(0,+) + store.pairing.count) * 45 + CGFloat(local.count + store.pairing.paired.count) * 32)
+        return max(40, CGFloat(local.reduce(0,+) + store.pairing.count) * 45 + CGFloat(max(1, local.count) + store.pairing.paired.count + (store.pinned.isEmpty ? 0 : 1)) * 32)
     }
 
     @ViewBuilder private func group(_ title: String, _ group: Page.Group, _ kind: PageLink.Kind, peer: String? = nil) -> some View {
-        let pages = peer.map { id in (store.pairing.remote[id] ?? []).filter { $0.group == group } } ?? store.pages(in: group)
+        let pages = store.pages(in: group).filter { !store.library.pinned($0) }
         if !pages.isEmpty {
             HStack(spacing: 6) {
                 if peer != nil && kind == .local {

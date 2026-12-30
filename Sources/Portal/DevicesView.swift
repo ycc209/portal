@@ -12,7 +12,7 @@ struct PeerHeader: View {
             Text(device.name).font(compact ? .caption.bold() : .headline).lineLimit(1)
             Spacer(minLength: 4)
             Circle().fill(list == nil ? Color.secondary : .green).frame(width: 7, height: 7)
-            Text(list.map { $0.isEmpty ? "沒有分享的頁面" : "\($0.count) 個頁面" } ?? "尚未連線")
+            Text(list.map { $0.isEmpty ? "沒有分享的頁面" : "已連線" } ?? "尚未連線")
                 .font(compact ? .caption : .callout).foregroundStyle(.secondary)
         }
         .padding(.horizontal, compact ? 8 : 12).frame(height: compact ? 30 : 26)
@@ -104,6 +104,12 @@ struct DevicesView: View {
             if paired {
                 Toggle("分享這台 Mac 的 localhost 網頁", isOn: Binding { pairing.sharesLocal(device.id) }
                     set: { pairing.setSharing(device.id, enabled: $0) }).controlSize(.small)
+            }
+            if paired {
+                Toggle("允許對方搜尋這台 Mac 的網站紀錄", isOn: Binding { pairing.sharesHistory(device.id) }
+                    set: { pairing.setHistory(device.id, enabled: $0) }).controlSize(.small)
+                Text("只回傳名稱、連接埠和最後看到時間。localhost 須同時開啟上方分享。")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             if let text = pairing.notices[device.id] { Text(text).foregroundStyle(.orange) }
         }

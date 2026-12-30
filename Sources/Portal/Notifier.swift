@@ -34,6 +34,11 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         }
     }
 
+    func remind(_ service: Service) {
+        send(id: "idle-" + service.id.uuidString, title: service.title,
+             body: "已有一段時間未從入口開啟。其他人或背景工作可能仍在使用。", info: [:])
+    }
+
     private func send(id: String, title: String, body: String, info: [String: String]) {
         let content = UNMutableNotificationContent()
         content.title = title

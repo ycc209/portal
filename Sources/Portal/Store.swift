@@ -7,6 +7,55 @@ import ServiceManagement
 @MainActor @Observable
 final class Store {
     let pairing = Pairing()
+    let previews = PreviewPool()
+    let navigation = PortalNavigation()
+    let history = ProjectHistory()
+    let manager: ServiceCenter
+    @ObservationIgnored private var runtime: Runtime?
+    private struct Runtime: Sendable {
+        let listeners: [Listener]
+        let origins: [Int:ProjectOrigin]
+        let owners: PortOwners
+        let usage: [Int32:UsageSample]
+    }
+    @ObservationIgnored private var pendingJournal: Task<Void, Never>?
+    var library: Library {
+        didSet { defaults.set(try? JSONEncoder().encode(library), forKey: "library-v1") }
+    }
+    var favoritesOnly = false
+    var shortcut = 0 {
+        didSet { defaults.set(shortcut, forKey: "searchHotKey"); registerShortcut() }
+    }
+    var shortcutWarning: String?
+    @ObservationIgnored var registerShortcut: () -> Void = {}
+    @ObservationIgnored var launchSearch: () -> Void = {}
+
+    var hiddenKeys: Set<String> { memory.hidden }
+    var allPages: [Page] { pages + pairing.paired.flatMap { pairing.remote[$0.id] ?? [] } }
+    var visible: [Page] { allPages.filter { $0.group != .other && (!favoritesOnly || library.favorite($0)) } }
+    var pinned: [Page] { visible.filter(library.pinned) }
+    func origin(_ page: Page) -> String {
+        guard let source = page.sourceID else { return "這台 Mac" }
+        return pairing.paired.first { $0.id == source }?.name ?? "遠端 Mac"
+    }
+    func results(_ query: String) -> [Page] {
+        var names = ["": pairing.me?.name ?? Host.current().localizedName ?? ""]
+        for peer in pairing.paired { names[peer.id] = peer.name + " " + peer.dns + " " + peer.ip }
+        return library.search(allPages, query: query, devices: names)
+    }
+    func resolved(_ page: Page, preview: UUID? = nil) -> URL? {
+        guard page.isRunning, let selected = mainLink(page), page.links.contains(selected) else { return nil }
+        if let id = page.sourceID {
+            guard pairing.remote[id]?.contains(page) == true else { return nil }
+            if selected.kind == .local { return pairing.localURL(page, preview: preview) }
+        }
+        return URL(string: selected.url)
+    }
+    @discardableResult func copyPage(_ page: Page, to board: NSPasteboard = .general) -> Bool {
+        guard let url = resolved(page) else { problem = "頁面已離線，請重新整理後再試。"; return false }
+        board.clearContents()
+        return board.setString(url.absoluteString, forType: .string)
+    }
     var showsDevices = false
     @ObservationIgnored private var readLaunchOptions = false
     private(set) var pages: [Page] = []
@@ -37,19 +86,43 @@ final class Store {
     /// Addresses this app made itself by moving a page. They are not news.
     @ObservationIgnored private var ownKeys: Set<String> = []
 
-    private struct Probe {
-        let pid: Int32
+    struct Probe {
+        let listener: Listener
+        let started: Date?
+        let token = UUID()
         var site: Site?
+        var stalled = false
         var isBusy = false
         var attempts = 0
         var nextTry = Date.distantPast
+
+        mutating func finish(site fresh: Site?, responded: Bool, previousTitle: String?, served: Bool, now: Date) {
+            isBusy = false
+            if let fresh { site = fresh }
+            else if stalled && responded {
+                // A previously unresponsive port must serve a web page again before sharing resumes.
+                site = nil
+            }
+            if !responded && site == nil, let previousTitle {
+                site = Site(title: previousTitle, icon: nil)
+            }
+            stalled = !responded && (site != nil || served)
+            if stalled { nextTry = now.addingTimeInterval(10) }
+            else if site != nil || served { nextTry = now.addingTimeInterval(30) }
+            else { nextTry = now.addingTimeInterval([5, 5, 10, 30, 60][safe: attempts - 1] ?? 300) }
+        }
     }
 
     init() {
         let environment = ProcessInfo.processInfo.environment
         // Both are only for trying the app out without touching the real Tailscale settings or the real list.
+        let config = URL.applicationSupportDirectory.appending(path: Bundle.main.bundleIdentifier ?? "Portal")
+            .appending(path: "Management/settings.json")
+        manager = ServiceCenter(file: environment["PORTAL_STORE"] == nil ? config : nil)
         source = Tailscale(override: environment["PORTAL_TAILSCALE"])
         defaults = environment["PORTAL_STORE"].flatMap(UserDefaults.init(suiteName:)) ?? .standard
+        library = defaults.data(forKey: "library-v1").flatMap { try? JSONDecoder().decode(Library.self, from: $0) } ?? Library()
+        shortcut = defaults.integer(forKey: "searchHotKey")
         memory = defaults.data(forKey: "memory").flatMap { try? JSONDecoder().decode(Memory.self, from: $0) } ?? Memory()
         notifiesLocal = !defaults.bool(forKey: "quietLocal")
         defaults.removeObject(forKey: "miniShared")
@@ -57,6 +130,8 @@ final class Store {
     }
 
     func start() {
+        pairing.management = manager
+        history.start(self, defaults: defaults)
         Task {
             var tick = 0
             while !Task.isCancelled {
@@ -96,7 +171,9 @@ final class Store {
 
     private func reportIfRequested() {
         guard CommandLine.arguments.contains("--portal-report") else { return }
+        let local = pages.filter { $0.group != .other }
         var info: [String: Any] = ["listening": pairing.listening, "error": pairing.error ?? "",
+                                   "localCount": local.count, "unresponsiveCount": local.filter(\.isUnresponsive).count,
                                    "paired": pairing.paired.map(\.id), "ports": pairing.remote.mapValues { $0.flatMap(\.links).map(\.port) }]
         if let id = option("--check-peer"), let port = option("--check-port").flatMap(Int.init),
            let page = pairing.remote[id]?.first(where: { $0.group == .local && $0.links.first?.port == port }),
@@ -107,8 +184,12 @@ final class Store {
     }
 
     func refresh() {
+        previews.refresh()
         pairing.update()
-        probes = probes.filter { $0.value.isBusy }
+        for port in Array(probes.keys) {
+            probes[port]?.nextTry = .distantPast
+            probes[port]?.attempts = 0
+        }
         Task { await scan(askTailscale: true) }
     }
 
@@ -127,39 +208,80 @@ final class Store {
             // Without an answer nothing can be said about what is new, so the check below waits.
             tailscaleAnswered = answer.addresses != nil
         }
-        if let found = await sockets { listeners = found.filter { $0.pid != getpid() } }
+        let found = await sockets
+        runtime = found
+        if let found { listeners = found.listeners }
 
         let ports = Set(listeners.map(\.port))
+        for port in icons.keys where !ports.contains(port) { icons[port] = nil }
         probes = probes.filter { ports.contains($0.key) }
         for listener in listeners { probe(listener) }
         rebuild()
         findNew()
+        previews.prune(Set(allPages.filter { $0.group != .other && $0.isRunning }.map(\.libraryKey)))
         isReady = true
+        if let found {
+            pendingJournal?.cancel()
+            pendingJournal = Task {
+                // Let fast localhost probes join the same scan, including after a relaunch.
+                try? await Task.sleep(for: .milliseconds(850))
+                guard !Task.isCancelled else { return }
+                history.update(self, sources: found.origins)
+            }
+        }
     }
 
-    private nonisolated static func readListeners() async -> [Listener]? {
+    nonisolated static func currentListener(_ port: Int) async -> Listener? {
+        guard let response = await runCommand("/usr/sbin/lsof", ["-nP", "-iTCP:\(port)", "-sTCP:LISTEN", "-Fpcn"]) else { return nil }
+        let text = String(decoding: response.output, as: UTF8.self)
+        guard Listeners.holders(of: port, in: text).count == 1,
+              let socket = Listeners.parse(text).first(where: { $0.port == port }) else { return nil }
+        return Listeners.describe(socket)
+    }
+
+    private nonisolated static func readListeners() async -> Runtime? {
         // lsof ends with 1 when it could not look into some process, and still prints the rest.
         guard let result = await runCommand("/usr/sbin/lsof", ["-nP", "-iTCP", "-sTCP:LISTEN", "-Fpcn"]), !result.output.isEmpty else { return nil }
-        return Listeners.parse(String(decoding: result.output, as: UTF8.self)).map { Listeners.describe($0) }
+        let all = Listeners.parse(String(decoding: result.output, as: UTF8.self))
+            .filter { $0.pid != getpid() }.map { Listeners.describe($0) }
+        var sources: [Int: ProjectOrigin] = [:]
+        for listener in all where listener.app == nil { sources[listener.port] = ProjectOrigin.capture(listener) }
+        let usage = await UsageSample.read(Set(sources.values.map(\.pid)))
+        return Runtime(listeners: all, origins: sources, owners: PortOwners(String(decoding: result.output, as: UTF8.self)), usage: usage)
     }
 
-    /// Asks a port for its front page once. A program that is still starting is asked again, less and less often.
     private func probe(_ listener: Listener) {
-        let port = listener.port, now = Date()
-        var entry = probes[port].flatMap { $0.pid == listener.pid ? $0 : nil } ?? Probe(pid: listener.pid)
-        guard !entry.isBusy, entry.site == nil, now >= entry.nextTry, listener.app == nil || entry.attempts < 2 else { return }
+        let port = listener.port
+        let origin = runtime?.origins[port]
+        var entry = probes[port] ?? Probe(listener: listener, started: origin?.started)
+        if entry.listener != listener || entry.started != origin?.started {
+            entry = Probe(listener: listener, started: origin?.started)
+            icons[port] = nil
+        }
+        let served = addresses?.contains { $0.backendPort == port } == true
+        guard !entry.isBusy, Date() >= entry.nextTry,
+              served || listener.app == nil || entry.attempts < 2 else { return }
+        let prior = history.recording && entry.site == nil ? history.journal?.lastSite(listener, origin: origin) : nil
+        let token = entry.token
+        let lightweight = entry.site != nil && !entry.stalled && entry.attempts > 0
+        let secure = entry.site?.isSecure ?? false
+        let known = prior != nil || served || entry.site != nil
         entry.isBusy = true
         entry.attempts += 1
-        entry.nextTry = now.addingTimeInterval([5, 5, 10, 30, 60][safe: entry.attempts - 1] ?? 300)
         probes[port] = entry
         Task {
-            let site = await SiteReader.read(port: port, isApp: listener.app != nil)
-            guard var entry = probes[port], entry.pid == listener.pid else { return }
-            entry.isBusy = false
-            entry.site = site
-            probes[port] = entry
-            icons[port] = site?.icon.flatMap(NSImage.init(data:))
-            if site != nil { rebuild() }
+            let result: (site: Site?, responded: Bool)
+            if lightweight {
+                result = (nil, await SiteReader.responds(port: port, secure: secure))
+            } else {
+                result = await SiteReader.inspect(port: port, isApp: listener.app != nil, known: known)
+            }
+            guard var current = probes[port], current.token == token else { return }
+            let wasStalled = current.stalled
+            current.finish(site: result.site, responded: result.responded, previousTitle: prior, served: served, now: .now)
+            probes[port] = current
+            if let site = result.site { icons[port] = site.icon.flatMap(NSImage.init(data:)) }
+            if result.site != nil || wasStalled != current.stalled { rebuild() }
         }
     }
 
@@ -168,14 +290,20 @@ final class Store {
         for address in addresses ?? [] {
             if let port = address.backendPort, let title = sites[port]?.title { memory.titles[Pages.tailKey(address)] = title }
         }
-        let next = Pages.build(addresses: addresses ?? [], listeners: listeners, sites: sites, memory: memory)
+        let next = Pages.build(addresses: addresses ?? [], listeners: listeners, sites: sites, memory: memory,
+                               unresponsive: Set(probes.filter { $0.value.stalled }.keys))
         if next != pages { pages = next }
+        if let runtime {
+            manager.update(next, listeners: listeners, origins: runtime.origins, owners: runtime.owners, samples: runtime.usage)
+        } else {
+            manager.update([], listeners: [], origins: [:], owners: PortOwners(""), samples: [:])
+        }
         pairing.publish(next, listeners: listeners)
         unread.formIntersection(next.map(\.id))
     }
 
     private func findNew() {
-        let now = Date(), local = pages.filter { $0.group == .local }
+        let now = Date(), local = pages.filter { $0.group == .local && $0.isRunning }
         let keys = Set(local.flatMap(\.keys))
         firstSeen = firstSeen.filter { keys.contains($0.key) }
         for key in keys where firstSeen[key] == nil { firstSeen[key] = now }
@@ -204,28 +332,34 @@ final class Store {
         return all.filter { unread.contains($0.id) } + all.filter { !unread.contains($0.id) }
     }
 
-    /// The link a click on the row opens: the Tailscale one, or localhost while Tailscale is off.
+    /// Default link for previews, copying and quick search: the Tailscale one, or localhost while Tailscale is off.
     func mainLink(_ page: Page) -> PageLink? {
         tailscale == .connected ? page.links.first : page.links.last
     }
 
+    @ObservationIgnored var openWebsite: (URL) -> Bool = { NSWorkspace.shared.open($0) }
+
     func open(_ link: PageLink, of page: Page) {
+        guard page.isRunning else { return }
         if let id = page.sourceID {
-            guard page.isRunning, pairing.remote[id]?.contains(page) == true, page.links.contains(link) else { return }
+            guard pairing.remote[id]?.contains(page) == true, page.links.contains(link) else { return }
             if link.kind == .local {
                 guard let url = pairing.localURL(page) else {
                     problem = "無法開啟遠端頁面，請確認兩台 Mac 的連線後再試。"
                     return
                 }
-                NSWorkspace.shared.open(url)
+                _ = openWebsite(url)
                 return
             }
         }
         unread.remove(page.id)
-        if let url = URL(string: link.url) { NSWorkspace.shared.open(url) }
+        if let url = URL(string: link.url), openWebsite(url) { manager.opened(page) }
     }
 
-    func markRead(_ id: String) { unread.remove(id) }
+    func markRead(_ id: String) {
+        unread.remove(id)
+        if let page = pages.first(where: { $0.id == id }) { manager.opened(page) }
+    }
     func markAllRead() { unread = [] }
 
     func copy(_ link: PageLink) {
@@ -237,19 +371,20 @@ final class Store {
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         for key in page.keys { memory.names[key] = name.isEmpty ? nil : name }
         rebuild()
+        history.update(self)
     }
 
     func setHidden(_ page: Page, _ hidden: Bool) {
         if hidden { memory.hidden.formUnion(page.keys) } else { memory.hidden.subtract(page.keys) }
         rebuild()
+        history.update(self)
     }
 
     // MARK: closing a page and moving it
 
-    /// The program behind a page, when closing it closes this page and nothing else.
-    func program(_ page: Page) -> Listener? {
-        guard !page.isRemote else { return nil }
-        return listeners.first { $0.port == page.localPort && $0.canBeStopped }
+    func canChange(_ link: PageLink) -> Bool {
+        guard let page = pages.first(where: { $0.links.contains(link) }) else { return false }
+        return !manager.protected(page)
     }
 
     /// The Tailscale address behind a link, when this app can take it down.
@@ -257,16 +392,9 @@ final class Store {
         link.kind == .local ? nil : addresses?.first { $0.url == link.url && !$0.isForeground }
     }
 
-    /// Asks the page's program to quit. `force` is for one that was asked and did not.
-    func stop(_ page: Page, force: Bool = false) async -> StopResult {
-        guard let program = program(page) else { return .changed }
-        let result = await Listeners.stop(port: program.port, expecting: program.pid, force: force)
-        await lookAgain()
-        return result
-    }
-
     /// Takes a Tailscale address down. The program keeps running. Returns what went wrong, in words for the user.
     func unshare(_ link: PageLink) async -> String? {
+        guard canChange(link) else { return "此服務受保護或已變更。" }
         guard let address = address(link), let words = ServeChange.remove(address) else { return "這個網址已經不在了。" }
         let refusal = await source.change(words)
         await lookAgain()
@@ -275,6 +403,7 @@ final class Store {
 
     /// Puts a Tailscale address on another port. The new one is made first, so that a refusal leaves the old one as it was.
     func move(_ link: PageLink, to port: Int) async -> String? {
+        guard canChange(link) else { return "此服務受保護或已變更。" }
         guard let address = address(link), let add = ServeChange.add(address, port: port), let remove = ServeChange.remove(address),
               let url = ServeChange.url(address, port: port) else { return "這個網址已經不在了。" }
         if port == address.port { return nil }

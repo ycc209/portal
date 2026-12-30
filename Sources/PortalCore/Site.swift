@@ -14,22 +14,38 @@ public struct Site: Sendable {
 public enum SiteReader {
     /// Nil when the port has no web page: a database, an app's private channel, a plain API.
     public static func read(port: Int, isApp: Bool, preview: Bool = false) async -> Site? {
-        let session = URLSession(configuration: configuration(timeout: preview ? 2 : (isApp ? 3 : 12)), delegate: LocalOnly(), delegateQueue: nil)
+        await inspect(port: port, isApp: isApp, preview: preview).site
+    }
+
+    /// Do not treat a JSON response, an HTTP error or an authentication challenge as a timeout.
+    public static func inspect(port: Int, isApp: Bool, preview: Bool = false, known: Bool = false) async -> (site: Site?, responded: Bool) {
+        var responded = false
+        let session = URLSession(configuration: configuration(timeout: preview ? 2 : (isApp ? 3 : known ? 5 : 12)), delegate: LocalOnly(), delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
         for scheme in isApp ? ["http"] : ["http", "https"] {
             guard let url = URL(string: "\(scheme)://localhost:\(port)/"),
                   let (body, response) = try? await session.data(from: url),
                   let http = response as? HTTPURLResponse else { continue }
+            responded = true
             let redirected = (300..<400).contains(http.statusCode)
             let isPage = http.mimeType == "text/html" && http.statusCode < (isApp ? 400 : 500)
             // A server that only speaks https answers a plain request with 400.
             if http.statusCode == 400 && scheme == "http" { continue }
-            guard isPage || (redirected && !isApp) else { return nil }
+            guard isPage || (redirected && !isApp) else { return (nil, true) }
             let html = String(decoding: body.prefix(600_000), as: UTF8.self)
             let icon = preview ? nil : await self.icon(in: html, page: http.url ?? url, session: session)
-            return Site(title: HTML.title(html), icon: icon, isSecure: scheme == "https")
+            return (Site(title: HTML.title(html), icon: icon, isSecure: scheme == "https"), true)
         }
-        return nil
+        return (nil, responded)
+    }
+
+    /// Periodic check of an already identified site. Stop at the HTTP headers.
+    public static func responds(port: Int, secure: Bool, timeout: TimeInterval = 5) async -> Bool {
+        guard let url = URL(string: "\(secure ? "https" : "http")://localhost:\(port)/") else { return false }
+        let session = URLSession(configuration: configuration(timeout: timeout), delegate: LocalOnly(), delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+        guard let (_, response) = try? await session.bytes(from: url) else { return false }
+        return response is HTTPURLResponse
     }
 
     private static func icon(in html: String, page: URL, session: URLSession) async -> Data? {
